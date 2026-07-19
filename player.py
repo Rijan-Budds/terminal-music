@@ -1,0 +1,575 @@
+import sys
+import os
+import subprocess
+import time
+import tempfile
+import json
+import socket
+import atexit
+from ytmusicapi import YTMusic
+import readchar
+import threading
+import requests
+import re
+
+# Global variables
+IPC_SOCKET = "/tmp/mpv-socket"
+config_path = ""
+yt = YTMusic()
+
+# Queue & State Management
+music_queue = []       
+current_track = None   
+last_played_track = None 
+loop_mode = False      
+stop_visualizer = False
+mpv_proc = None
+
+# Dashboard UI States
+current_status = "💿 Ready"
+show_help_overlay = False
+show_queue_overlay = False
+show_lyrics_overlay = False
+
+# Synced Lyrics Context
+parsed_lyrics = []       # Holds list of dicts: [{'time': float, 'text': str}]
+current_playback_time = 0.0
+lyrics_lock = threading.Lock()
+
+def clean_terminal():
+    os.system('clear' if os.name == 'posix' else 'cls')
+
+def draw_dashboard():
+    """Redraws the entire user interface cleanly in place without trailing lines."""
+    global current_playback_time, parsed_lyrics
+    clean_terminal()
+    print("=================================")
+    print("      💿 ACTIVE PLAYBACK         ")
+    print("=================================")
+    if current_track:
+        print(f"🔊 Title:  {current_track.get('title')}")
+    else:
+        print("🔊 Title:  None")
+    print(f"📢 Status: {current_status}")
+    print("---------------------------------------------------------")
+    print("🎧 DJ Active! [h] Help | [s] Search | [v] Queue | [y] Synced Lyrics")
+    print("---------------------------------------------------------")
+
+    if show_help_overlay:
+        print("\n📖 --- DJ PLAYER HELP DESK ---")
+        print("  [Space]   -> Play / Pause Toggle")
+        print("  [r]       -> Toggle Audio Direction (Plays Backwards!)")
+        print("  [← / →]   -> Rewind / Fast Forward 10 Seconds")
+        print("  [+ / -]   -> Volume Up / Volume Down")
+        print("  [[ / ]]   -> Decrease / Increase Playback Tempo Speed")
+        print("  [0]       -> Reset Tempo Speed back to 1.0x")
+        print("  [l]       -> Toggle Track Loop Mode")
+        print("  [s]       -> Search & Add tracks to Active Queue")
+        print("  [v]       -> View Current Queue List")
+        print("  [y]       -> Toggle/View Synced Lyrics")
+        print("  [n]       -> Skip to Next Track")
+        print("  [h]       -> Toggle/Close this Help Desk Menu")
+        print("  [q]       -> Stop current song & go back to main menu")
+        print("  [x]       -> Exit & shut down application completely")
+        print("---------------------------------------------------------")
+
+    if show_queue_overlay:
+        print("\n📋 --- CURRENT PLAYBACK QUEUE ---")
+        if not music_queue:
+            print("  (Queue is currently empty - YouTube Autoplay is standby)")
+        else:
+            for idx, t in enumerate(music_queue):
+                print(f"  [{idx + 1}] {t.get('title')}")
+        print("---------------------------------------------------------")
+
+    if show_lyrics_overlay:
+        print("\n🎤 --- LIVE SYNCED LYRICS ---")
+        with lyrics_lock:
+            if not parsed_lyrics:
+                print("   Searching or no timed lyrics found for this song...")
+            else:
+                # 1. Determine which line index is currently active
+                active_idx = -1
+                for i, line in enumerate(parsed_lyrics):
+                    if current_playback_time >= line['time']:
+                        active_idx = i
+                    else:
+                        break
+
+                # 2. Define our viewport window sizes
+                lines_before = 4  
+                lines_after = 12  
+
+                # 3. Calculate start and end indices so we don't go out of bounds
+                start_idx = max(0, active_idx - lines_before)
+                end_idx = min(len(parsed_lyrics), active_idx + lines_after + 1)
+
+                if active_idx < lines_before:
+                    end_idx = min(len(parsed_lyrics), start_idx + lines_before + lines_after + 1)
+
+                # 4. Only print the lines inside our current scrolling window
+                for i in range(start_idx, end_idx):
+                    line = parsed_lyrics[i]
+                    if i == active_idx:
+                        print(f"\033[1;37m👉 {line['text']}\033[0m")
+                    else:
+                        print(f"\033[2;90m   {line['text']}\033[0m")
+                        
+        print("---------------------------------------------------------")
+        
+    print("\n") 
+
+def update_status(msg):
+    global current_status
+    current_status = msg
+    draw_dashboard()
+
+def parse_time(time_str):
+    """Converts MM:SS.xx or MM:SS to seconds float."""
+    try:
+        parts = time_str.split(':')
+        minutes = int(parts[0])
+        seconds = float(parts[1])
+        return minutes * 60 + seconds
+    except ValueError:
+        return 0.0
+
+def fetch_synced_lyrics(title, artist):
+    """Fetches and parses LRC timestamped lyrics from LRCLib API."""
+    global parsed_lyrics
+    with lyrics_lock:
+        parsed_lyrics = []
+        
+    try:
+        url = "https://lrclib.net/api/get"
+        params = {'track_name': title, 'artist_name': artist}
+        response = requests.get(url, params=params, timeout=5)
+        
+        if response.status_code == 200:
+            data = response.json()
+            synced_text = data.get('syncedLyrics')
+            
+            if synced_text:
+                lines = synced_text.split('\n')
+                temp_lyrics = []
+                for line in lines:
+                    match = re.match(r'^\[(\d+:\d+\.?\d*)\](.*)', line.strip())
+                    if match:
+                        t_val = parse_time(match.group(1))
+                        text = match.group(2).strip()
+                        temp_lyrics.append({'time': t_val, 'text': text})
+                
+                with lyrics_lock:
+                    parsed_lyrics = temp_lyrics
+                return
+                
+            plain_text = data.get('plainLyrics')
+            if plain_text:
+                temp_lyrics = [{'time': 0.0, 'text': "[Plain Text Lyrics Context Only]"}]
+                for line in plain_text.split('\n'):
+                    if line.strip():
+                        temp_lyrics.append({'time': 0.0, 'text': line.strip()})
+                with lyrics_lock:
+                    parsed_lyrics = temp_lyrics
+                return
+
+    except Exception:
+        pass
+        
+    with lyrics_lock:
+        parsed_lyrics = [{'time': 0.0, 'text': "❌ No synchronized lyrics available for this song."}]
+
+def track_mpv_time_and_refresh():
+    """Background loop that polls mpv for the time and forces dashboard re-renders."""
+    global current_playback_time, stop_visualizer
+    while not stop_visualizer:
+        if mpv_proc and mpv_proc.poll() is None:
+            try:
+                payload = json.dumps({"command": ["get_property", "time-pos"]}) + "\n"
+                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                client.connect(IPC_SOCKET)
+                client.sendall(payload.encode('utf-8'))
+                response = client.recv(1024).decode('utf-8')
+                client.close()
+                
+                data = json.loads(response)
+                if "data" in data and data["data"] is not None:
+                    current_playback_time = float(data["data"])
+                    if show_lyrics_overlay:
+                        draw_dashboard()
+            except Exception:
+                pass
+        time.sleep(0.3)
+
+def search_and_add_to_queue(yt_instance, interactive=True):
+    if not interactive:
+        query = input("\n🎵 Enter song or artist name to start: ").strip()
+    else:
+        clean_terminal()
+        print("="*40)
+        query = input("🔍 [Queue Search] Enter song/artist name: ").strip()
+        print("="*40)
+
+    if not query:
+        print("Search cannot be empty.")
+        time.sleep(1)
+        return False
+
+    print("🔎 Searching YouTube Music...")
+    try:
+        results = yt_instance.search(query, filter="songs")[:5]
+    except Exception as e:
+        print(f"Search failed: {e}")
+        time.sleep(1.5)
+        return False
+
+    if not results:
+        print("No results found.")
+        time.sleep(1.5)
+        return False
+
+    print("\n--- Search Results ---")
+    for idx, track in enumerate(results):
+        title = track.get('title', 'Unknown Title')
+        artists = ", ".join([a['name'] for a in track.get('artists', [])])
+        print(f"[{idx + 1}] {title} - {artists}")
+
+    while True:
+        choice = input("\nSelect a number to add to queue (or 'c' to cancel, 'x' to exit application): ").strip().lower()
+        if choice == 'c':
+            return False
+        if choice == 'x':
+            print("\nGoodbye!")
+            sys.exit(0)
+        if choice.isdigit() and 1 <= int(choice) <= len(results):
+            selected = results[int(choice) - 1]
+            music_queue.append(selected)
+            print(f"✅ Added to Queue: {selected.get('title')}")
+            time.sleep(1)
+            return True
+        print("Invalid selection. Try again.")
+
+def fetch_autoplay_next(video_id):
+    try:
+        playlist = yt.get_watch_playlist(videoId=video_id, limit=5)
+        tracks = playlist.get('tracks', [])
+        for candidate in tracks:
+            if candidate.get('videoId') != video_id:
+                return candidate
+    except Exception:
+        pass
+    return None
+
+def get_audio_stream(video_id):
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    cmd = ["yt-dlp", "-g", "-f", "ba", url]
+    try:
+        stream_url = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode("utf-8").strip()
+        return stream_url
+    except Exception:
+        return None
+
+def send_mpv_command(command_list):
+    try:
+        payload = json.dumps({"command": command_list}) + "\n"
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(IPC_SOCKET)
+        client.sendall(payload.encode('utf-8'))
+        client.close()
+    except Exception:
+        pass
+
+def run_visualizer():
+    global stop_visualizer, config_path
+    if not os.path.exists(config_path):
+        return
+    cava_cmd = ["cava", "-p", config_path]
+    proc = subprocess.Popen(cava_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    bars_chars = [" ", " ", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    
+    try:
+        while not stop_visualizer:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            values = line.strip().split(';')
+            output_str = ""
+            for v in values:
+                if v.isdigit():
+                    val = min(max(int(v), 0), 8)
+                    output_str += bars_chars[val] + " "
+            if output_str.strip() and not show_lyrics_overlay:
+                sys.stdout.write(f"\r📊 Visualizer:  {output_str}        ")
+                sys.stdout.flush()
+    finally:
+        proc.terminate()
+        proc.wait()
+
+def control_loop():
+    global stop_visualizer, loop_mode, current_track, mpv_proc
+    global show_help_overlay, show_queue_overlay, show_lyrics_overlay
+    
+    draw_dashboard()
+    stop_visualizer = False
+    
+    viz_thread = threading.Thread(target=run_visualizer)
+    viz_thread.daemon = True
+    viz_thread.start()
+    
+    timer_thread = threading.Thread(target=track_mpv_time_and_refresh)
+    timer_thread.daemon = True
+    timer_thread.start()
+    
+    is_paused = False
+    is_reversed = False
+    current_speed = 1.0
+    
+    while True:
+        if mpv_proc and mpv_proc.poll() is not None:
+            stop_visualizer = True
+            viz_thread.join()
+            timer_thread.join()
+            return "finished"
+
+        key = readchar.readkey()
+        
+        if key.lower() == 'h':
+            show_help_overlay = not show_help_overlay
+            show_queue_overlay = False
+            show_lyrics_overlay = False
+            draw_dashboard()
+        elif key.lower() == 'v':
+            show_queue_overlay = not show_queue_overlay
+            show_help_overlay = False
+            show_lyrics_overlay = False
+            draw_dashboard()
+        elif key.lower() == 'y':
+            show_lyrics_overlay = not show_lyrics_overlay
+            show_help_overlay = False
+            show_queue_overlay = False
+            draw_dashboard()
+        elif key.lower() == 's':
+            stop_visualizer = True
+            viz_thread.join()
+            timer_thread.join()
+            search_and_add_to_queue(yt, interactive=True)
+            
+            stop_visualizer = False
+            viz_thread = threading.Thread(target=run_visualizer)
+            viz_thread.daemon = True
+            viz_thread.start()
+            timer_thread = threading.Thread(target=track_mpv_time_and_refresh)
+            timer_thread.daemon = True
+            timer_thread.start()
+            draw_dashboard()
+        elif key == ' ':
+            if not is_paused:
+                send_mpv_command(["set_property", "pause", True])
+                is_paused = True
+                update_status("⏸️  Paused")
+            else:
+                send_mpv_command(["set_property", "pause", False])
+                is_paused = False
+                update_status("▶️ Playing forward")
+        elif key.lower() == 'r':
+            is_reversed = not is_reversed
+            if is_reversed:
+                # Set the filter and perform a tiny 0-second relative seek to force an immediate stream cache flush
+                send_mpv_command(["af", "set", "areverse"])
+                send_mpv_command(["seek", 0, "relative"])
+                update_status("🔄 REVERSE MODE ACTIVE (Audio flipping)")
+            else:
+                send_mpv_command(["af", "set", ""])
+                send_mpv_command(["seek", 0, "relative"])
+                update_status("▶️ Playing forward")
+        elif key == '+':
+            send_mpv_command(["add", "volume", 5])
+            update_status("🔊 Volume increased (+5)")
+        elif key == '-':
+            send_mpv_command(["add", "volume", -5])
+            update_status("🔉 Volume decreased (-5)")
+        elif key == ']':
+            current_speed = min(current_speed + 0.1, 3.0)
+            send_mpv_command(["set_property", "speed", current_speed])
+            update_status(f"⚡ Speed: {current_speed:.1f}x")
+        elif key == '[':
+            current_speed = max(current_speed - 0.1, 0.3)
+            send_mpv_command(["set_property", "speed", current_speed])
+            update_status(f"⚡ Speed: {current_speed:.1f}x")
+        elif key == '0':
+            current_speed = 1.0
+            send_mpv_command(["set_property", "speed", 1.0])
+            update_status("⚡ Speed Reset to 1.0x")
+        elif key.lower() == 'l':
+            loop_mode = not loop_mode
+            status = "ENABLED" if loop_mode else "DISABLED"
+            update_status(f"🔁 Loop Mode: {status}")
+        elif key.lower() == 'n':
+            stop_visualizer = True
+            send_mpv_command(["quit"])
+            viz_thread.join()
+            timer_thread.join()
+            return "next"
+        elif key.lower() == 'q':
+            stop_visualizer = True
+            send_mpv_command(["quit"])
+            viz_thread.join()
+            timer_thread.join()
+            return "menu"
+        elif key.lower() == 'x':
+            send_mpv_command(["quit"])
+            print("\nGoodbye!")
+            sys.exit(0)
+        elif key == readchar.key.RIGHT:
+            send_mpv_command(["seek", 10, "relative"])
+            update_status("⏩ Fast Forward 10s")
+        elif key == readchar.key.LEFT:
+            send_mpv_command(["seek", -10, "relative"])
+            update_status("⏪ Rewind 10s")
+
+def handle_countdown():
+    if not music_queue:
+        return True
+        
+    next_up = music_queue[0]
+    clean_terminal()
+    print("=================================")
+    print("      ⏳ TRACK TRANSITION        ")
+    print("=================================")
+    print(f"⏳ Next Up: {next_up.get('title')}")
+    print("👉 Press [Enter] to play instantly | [c] to cancel track & return to menu")
+    print("---------------------------------------------------------")
+    
+    for remaining in range(10, 0, -1):
+        sys.stdout.write(f"\r⏱️ Auto-starting in {remaining} seconds... ")
+        sys.stdout.flush()
+        
+        import select
+        ready, _, _ = select.select([sys.stdin], [], [], 1.0)
+        if ready:
+            response = sys.stdin.readline().strip().lower()
+            if response == 'c':
+                music_queue.pop(0)
+                return False
+            else:
+                return True
+    return True
+
+def main():
+    global config_path, mpv_proc, current_track, loop_mode, last_played_track
+    global current_status, show_help_overlay, show_queue_overlay, show_lyrics_overlay, music_queue
+    global current_playback_time
+    
+    with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
+        f.write("[general]\nbars = 12\n\n[output]\nmethod = raw\ndata_format = ascii\nstyle = basic\nascii_max_range = 8\n")
+        config_path = f.name
+
+    def cleanup_on_exit():
+        global stop_visualizer
+        stop_visualizer = True
+        if mpv_proc and mpv_proc.poll() is None:
+            mpv_proc.terminate()
+            mpv_proc.wait()
+        if os.path.exists(config_path):
+            os.remove(config_path)
+        if os.path.exists(IPC_SOCKET):
+            os.remove(IPC_SOCKET)
+
+    atexit.register(cleanup_on_exit)
+
+    try:
+        while True:
+            if not music_queue and not current_track:
+                if last_played_track and last_played_track.get('videoId'):
+                    current_status = "✨ Fetching YouTube Autoplay recommendations..."
+                    clean_terminal()
+                    autoplay_track = fetch_autoplay_next(last_played_track['videoId'])
+                    if autoplay_track:
+                        music_queue.append(autoplay_track)
+                        current_status = f"✨ YouTube Autoplay queued: {autoplay_track.get('title')}"
+                    else:
+                        last_played_track = None
+                
+                if not music_queue:
+                    clean_terminal()
+                    print("=================================")
+                    print("   Terminal Player Jukebox v6    ")
+                    print("=================================")
+                    search_and_add_to_queue(yt, interactive=False)
+                    continue
+            
+            if not current_track and music_queue:
+                current_track = music_queue.pop(0)
+                last_played_track = current_track
+                current_status = "💿 Loading audio track stream..."
+                show_help_overlay = False
+                show_queue_overlay = False
+                show_lyrics_overlay = False
+                current_playback_time = 0.0
+                
+            if not current_track:
+                continue
+            
+            title = current_track.get('title', '')
+            artist = ""
+            if current_track.get('artists'):
+                artist = current_track['artists'][0].get('name', '')
+            
+            lyrics_thread = threading.Thread(target=fetch_synced_lyrics, args=(title, artist))
+            lyrics_thread.daemon = True
+            lyrics_thread.start()
+
+            stream_url = get_audio_stream(current_track['videoId'])
+            if not stream_url:
+                current_track = None
+                time.sleep(1)
+                continue
+
+            if os.path.exists(IPC_SOCKET):
+                os.remove(IPC_SOCKET)
+                
+            # CRITICAL WORKAROUND: Force mpv to cache the live network stream into a local buffer.
+            # This makes the active media block seekable, allowing filters like `areverse` to execute properly.
+            mpv_cmd = [
+                "mpv", 
+                "--no-video", 
+                f"--input-ipc-server={IPC_SOCKET}", 
+                "--cache=yes",
+                "--demuxer-max-bytes=500MiB",
+                "--demuxer-seekable-cache=yes",
+                stream_url
+            ]
+            mpv_proc = subprocess.Popen(mpv_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            
+            time.sleep(1.2)
+            current_status = "▶️ Playing forward"
+            
+            action = control_loop()
+            
+            if action == "menu":
+                current_track = None
+                last_played_track = None  
+                music_queue.clear()       
+                continue
+            
+            if action == "finished" or action == "next":
+                if loop_mode:
+                    pass
+                else:
+                    current_track = None
+                    if not music_queue and last_played_track:
+                        autoplay_track = fetch_autoplay_next(last_played_track['videoId'])
+                        if autoplay_track:
+                            music_queue.append(autoplay_track)
+                    
+                    if music_queue:
+                        should_play = handle_countdown()
+                        if not should_play:
+                            current_track = None
+            
+    except KeyboardInterrupt:
+        print("\n\nExiting safely...")
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()
