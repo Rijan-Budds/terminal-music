@@ -31,17 +31,35 @@ show_help_overlay = False
 show_queue_overlay = False
 show_lyrics_overlay = False
 
-# Synced Lyrics Context
-parsed_lyrics = []       # Holds list of dicts: [{'time': float, 'text': str}]
+# Synced Lyrics Context & Timeline Data
+parsed_lyrics = []       
 current_playback_time = 0.0
+total_duration = 0.0
 lyrics_lock = threading.Lock()
 
 def clean_terminal():
     os.system('clear' if os.name == 'posix' else 'cls')
 
+def format_time(seconds):
+    """Formats raw seconds float into MM:SS format."""
+    if not seconds or seconds < 0:
+        return "00:00"
+    m, s = divmod(int(seconds), 60)
+    return f"{m:02d}:{s:02d}"
+
+def render_timeline_bar(curr, total, width=22):
+    """Renders a progress bar string."""
+    if not total or total <= 0:
+        return f"▶ {format_time(curr)} [----------------------] --:--"
+    
+    pct = min(curr / total, 1.0)
+    filled = int(width * pct)
+    bar = "█" * filled + "░" * (width - filled)
+    return f"▶ {format_time(curr)} [{bar}] {format_time(total)}"
+
 def draw_dashboard():
-    """Redraws the entire user interface cleanly in place without trailing lines."""
-    global current_playback_time, parsed_lyrics
+    """Redraws the entire user interface cleanly in place."""
+    global current_playback_time, total_duration, parsed_lyrics
     clean_terminal()
     print("=================================")
     print("      💿 ACTIVE PLAYBACK         ")
@@ -50,9 +68,13 @@ def draw_dashboard():
         print(f"🔊 Title:  {current_track.get('title')}")
     else:
         print("🔊 Title:  None")
+        
+    # Render Song Timeline
+    timeline_str = render_timeline_bar(current_playback_time, total_duration)
+    print(f"⏱️  Time:   {timeline_str}")
     print(f"📢 Status: {current_status}")
     print("---------------------------------------------------------")
-    print("🎧 DJ Active! [h] Help | [s] Search | [v] Queue | [y] Synced Lyrics")
+    print("🎧 DJ Active! [h] Help | [s] Search | [v] Queue | [y] Lyrics | [d] Download")
     print("---------------------------------------------------------")
 
     if show_help_overlay:
@@ -67,10 +89,11 @@ def draw_dashboard():
         print("  [s]       -> Search & Add tracks to Active Queue")
         print("  [v]       -> View Current Queue List")
         print("  [y]       -> Toggle/View Synced Lyrics")
+        print("  [d]       -> Download Current Track as MP3")
         print("  [n]       -> Skip to Next Track")
-        print("  [h]       -> Toggle/Close this Help Desk Menu")
+        print("  [h]       -> Toggle/Close Help Desk Menu")
         print("  [q]       -> Stop current song & go back to main menu")
-        print("  [x]       -> Exit & shut down application completely")
+        print("  [x]       -> Exit application")
         print("---------------------------------------------------------")
 
     if show_queue_overlay:
@@ -88,7 +111,6 @@ def draw_dashboard():
             if not parsed_lyrics:
                 print("   Searching or no timed lyrics found for this song...")
             else:
-                # 1. Determine which line index is currently active
                 active_idx = -1
                 for i, line in enumerate(parsed_lyrics):
                     if current_playback_time >= line['time']:
@@ -96,18 +118,15 @@ def draw_dashboard():
                     else:
                         break
 
-                # 2. Define our viewport window sizes
                 lines_before = 4  
                 lines_after = 12  
 
-                # 3. Calculate start and end indices so we don't go out of bounds
                 start_idx = max(0, active_idx - lines_before)
                 end_idx = min(len(parsed_lyrics), active_idx + lines_after + 1)
 
                 if active_idx < lines_before:
                     end_idx = min(len(parsed_lyrics), start_idx + lines_before + lines_after + 1)
 
-                # 4. Only print the lines inside our current scrolling window
                 for i in range(start_idx, end_idx):
                     line = parsed_lyrics[i]
                     if i == active_idx:
@@ -125,7 +144,6 @@ def update_status(msg):
     draw_dashboard()
 
 def parse_time(time_str):
-    """Converts MM:SS.xx or MM:SS to seconds float."""
     try:
         parts = time_str.split(':')
         minutes = int(parts[0])
@@ -135,7 +153,6 @@ def parse_time(time_str):
         return 0.0
 
 def fetch_synced_lyrics(title, artist):
-    """Fetches and parses LRC timestamped lyrics from LRCLib API."""
     global parsed_lyrics
     with lyrics_lock:
         parsed_lyrics = []
@@ -179,27 +196,89 @@ def fetch_synced_lyrics(title, artist):
     with lyrics_lock:
         parsed_lyrics = [{'time': 0.0, 'text': "❌ No synchronized lyrics available for this song."}]
 
+def download_current_track(track):
+    """Downloads track with real-time percentage progress updates."""
+    if not track or not track.get('videoId'):
+        return
+        
+    video_id = track['videoId']
+    title = track.get('title', 'Unknown Track')
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    
+    download_dir = os.path.expanduser("~/Downloads")
+    os.makedirs(download_dir, exist_ok=True)
+    
+    output_template = os.path.join(download_dir, "%(title)s.%(ext)s")
+    
+    cmd = [
+        "yt-dlp",
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "0",
+        "--newline",
+        "-o", output_template,
+        url
+    ]
+    
+    update_status(f"📥 Starting download for '{title}'...")
+    
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in iter(proc.stdout.readline, ''):
+            if '[download]' in line and '%' in line:
+                # Extract percentage and speed using regex
+                pct_match = re.search(r'(\d+\.\d+)%', line)
+                speed_match = re.search(r'at\s+([^\s]+)', line)
+                
+                if pct_match:
+                    pct = pct_match.group(1)
+                    speed = speed_match.group(1) if speed_match else ""
+                    update_status(f"📥 Downloading: {pct}% ({speed})")
+            elif '[ExtractAudio]' in line:
+                update_status("⚙️ Converting audio stream to MP3...")
+                
+        proc.wait()
+        if proc.returncode == 0:
+            update_status(f"✅ Saved MP3 to ~/Downloads!")
+        else:
+            update_status(f"❌ Failed to download '{title}'.")
+    except Exception:
+        update_status(f"❌ Error during download.")
+
 def track_mpv_time_and_refresh():
-    """Background loop that polls mpv for the time and forces dashboard re-renders."""
-    global current_playback_time, stop_visualizer
+    """Background loop polling mpv for playback time & duration."""
+    global current_playback_time, total_duration, stop_visualizer
     while not stop_visualizer:
         if mpv_proc and mpv_proc.poll() is None:
             try:
-                payload = json.dumps({"command": ["get_property", "time-pos"]}) + "\n"
+                # Query current playback timestamp
+                payload_time = json.dumps({"command": ["get_property", "time-pos"]}) + "\n"
+                # Query total track duration
+                payload_dur = json.dumps({"command": ["get_property", "duration"]}) + "\n"
+                
                 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 client.connect(IPC_SOCKET)
-                client.sendall(payload.encode('utf-8'))
-                response = client.recv(1024).decode('utf-8')
+                
+                client.sendall(payload_time.encode('utf-8'))
+                res_time = client.recv(1024).decode('utf-8')
+                
+                client.sendall(payload_dur.encode('utf-8'))
+                res_dur = client.recv(1024).decode('utf-8')
+                
                 client.close()
                 
-                data = json.loads(response)
-                if "data" in data and data["data"] is not None:
-                    current_playback_time = float(data["data"])
-                    if show_lyrics_overlay:
-                        draw_dashboard()
+                data_time = json.loads(res_time)
+                data_dur = json.loads(res_dur)
+                
+                if "data" in data_time and data_time["data"] is not None:
+                    current_playback_time = float(data_time["data"])
+                if "data" in data_dur and data_dur["data"] is not None:
+                    total_duration = float(data_dur["data"])
+                    
+                draw_dashboard()
             except Exception:
                 pass
-        time.sleep(0.3)
+        time.sleep(0.4)
 
 def search_and_add_to_queue(yt_instance, interactive=True):
     if not interactive:
@@ -235,7 +314,7 @@ def search_and_add_to_queue(yt_instance, interactive=True):
         print(f"[{idx + 1}] {title} - {artists}")
 
     while True:
-        choice = input("\nSelect a number to add to queue (or 'c' to cancel, 'x' to exit application): ").strip().lower()
+        choice = input("\nSelect a number to add to queue (or 'c' to cancel, 'x' to exit): ").strip().lower()
         if choice == 'c':
             return False
         if choice == 'x':
@@ -348,6 +427,13 @@ def control_loop():
             show_help_overlay = False
             show_queue_overlay = False
             draw_dashboard()
+        elif key.lower() == 'd':
+            if current_track:
+                dl_thread = threading.Thread(target=download_current_track, args=(current_track,))
+                dl_thread.daemon = True
+                dl_thread.start()
+            else:
+                update_status("⚠️ No track playing to download.")
         elif key.lower() == 's':
             stop_visualizer = True
             viz_thread.join()
@@ -374,7 +460,6 @@ def control_loop():
         elif key.lower() == 'r':
             is_reversed = not is_reversed
             if is_reversed:
-                # Set the filter and perform a tiny 0-second relative seek to force an immediate stream cache flush
                 send_mpv_command(["af", "set", "areverse"])
                 send_mpv_command(["seek", 0, "relative"])
                 update_status("🔄 REVERSE MODE ACTIVE (Audio flipping)")
@@ -458,7 +543,7 @@ def handle_countdown():
 def main():
     global config_path, mpv_proc, current_track, loop_mode, last_played_track
     global current_status, show_help_overlay, show_queue_overlay, show_lyrics_overlay, music_queue
-    global current_playback_time
+    global current_playback_time, total_duration
     
     with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
         f.write("[general]\nbars = 12\n\n[output]\nmethod = raw\ndata_format = ascii\nstyle = basic\nascii_max_range = 8\n")
@@ -493,7 +578,7 @@ def main():
                 if not music_queue:
                     clean_terminal()
                     print("=================================")
-                    print("   Terminal Player Jukebox v6    ")
+                    print("   Terminal Player Jukebox v8    ")
                     print("=================================")
                     search_and_add_to_queue(yt, interactive=False)
                     continue
@@ -506,6 +591,7 @@ def main():
                 show_queue_overlay = False
                 show_lyrics_overlay = False
                 current_playback_time = 0.0
+                total_duration = 0.0
                 
             if not current_track:
                 continue
@@ -528,8 +614,6 @@ def main():
             if os.path.exists(IPC_SOCKET):
                 os.remove(IPC_SOCKET)
                 
-            # CRITICAL WORKAROUND: Force mpv to cache the live network stream into a local buffer.
-            # This makes the active media block seekable, allowing filters like `areverse` to execute properly.
             mpv_cmd = [
                 "mpv", 
                 "--no-video", 
