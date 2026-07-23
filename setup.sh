@@ -48,3 +48,9 @@ echo "🚀 To run your player, use the following commands:"
 echo "   source .venv/bin/activate"
 echo "   python3 your_script_name.py"
 echo "================================================="
+
+#!/bin/bash
+echo "Installing System Dependencies..."
+sudo apt update && sudo apt install -y mpv cava chafa yt-dlp
+pip install -r requirements.txt
+echo "Done! Run python player.py to start."

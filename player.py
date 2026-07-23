@@ -11,6 +11,7 @@ import readchar
 import threading
 import requests
 import re
+import shutil
 
 # Global variables
 IPC_SOCKET = "/tmp/mpv-socket"
@@ -31,56 +32,129 @@ show_help_overlay = False
 show_queue_overlay = False
 show_lyrics_overlay = False
 
-# Synced Lyrics Context & Timeline Data
+# Synced Lyrics & Art Context
 parsed_lyrics = []       
 current_playback_time = 0.0
 total_duration = 0.0
+ascii_art_lines = []
 lyrics_lock = threading.Lock()
+art_lock = threading.Lock()
 
 def clean_terminal():
     os.system('clear' if os.name == 'posix' else 'cls')
 
 def format_time(seconds):
-    """Formats raw seconds float into MM:SS format."""
     if not seconds or seconds < 0:
         return "00:00"
     m, s = divmod(int(seconds), 60)
     return f"{m:02d}:{s:02d}"
 
-def render_timeline_bar(curr, total, width=22):
-    """Renders a progress bar string."""
+def render_timeline_bar(curr, total, width=20):
     if not total or total <= 0:
-        return f"▶ {format_time(curr)} [----------------------] --:--"
+        return f"▶ {format_time(curr)} [--------------------] --:--"
     
     pct = min(curr / total, 1.0)
     filled = int(width * pct)
     bar = "█" * filled + "░" * (width - filled)
     return f"▶ {format_time(curr)} [{bar}] {format_time(total)}"
 
-def draw_dashboard():
-    """Redraws the entire user interface cleanly in place."""
-    global current_playback_time, total_duration, parsed_lyrics
-    clean_terminal()
-    print("=================================")
-    print("      💿 ACTIVE PLAYBACK         ")
-    print("=================================")
-    if current_track:
-        print(f"🔊 Title:  {current_track.get('title')}")
-    else:
-        print("🔊 Title:  None")
+def fetch_ascii_art(track):
+    """Downloads thumbnail and converts it to ASCII art lines using chafa if available."""
+    global ascii_art_lines
+    
+    chafa_path = shutil.which("chafa")
+    if not chafa_path:
+        with art_lock:
+            ascii_art_lines = [
+                " ┌────────────────────┐ ",
+                " │  Install 'chafa'   │ ",
+                " │  for Album Art!    │ ",
+                " │                    │ ",
+                " │  sudo apt install  │ ",
+                " │        chafa       │ ",
+                " └────────────────────┘ "
+            ]
+        return
+
+    with art_lock:
+        ascii_art_lines = [" [Loading Art...] "]
         
-    # Render Song Timeline
+    if not track or not track.get('videoId'):
+        with art_lock:
+            ascii_art_lines = []
+        return
+
+    # High-res YouTube thumbnail URL
+    thumb_url = f"https://img.youtube.com/vi/{track['videoId']}/hqdefault.jpg"
+    
+    try:
+        res = requests.get(thumb_url, timeout=4)
+        if res.status_code == 200:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp_img:
+                tmp_img.write(res.content)
+                tmp_path = tmp_img.name
+
+            # Run chafa to generate terminal artwork (Width: 26, Height: 12)
+            cmd = [chafa_path, "--size=26x12", tmp_path]
+            output = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
+            
+            lines = output.splitlines()
+            with art_lock:
+                ascii_art_lines = lines
+                
+            os.remove(tmp_path)
+            return
+    except Exception:
+        pass
+
+    with art_lock:
+        ascii_art_lines = [
+            " ┌────────────────────┐ ",
+            " │                    │ ",
+            " │   NO ALBUM ART     │ ",
+            " │     AVAILABLE      │ ",
+            " │                    │ ",
+            " └────────────────────┘ "
+        ]
+
+def draw_dashboard():
+    """Redraws the interface with ASCII Art side-by-side."""
+    global current_playback_time, total_duration, parsed_lyrics, ascii_art_lines
+    clean_terminal()
+    print("=========================================================")
+    print("               💿 TERMINAL JUKEBOX ACTIVE                ")
+    print("=========================================================")
+
+    # Prepare info side
+    title = current_track.get('title', 'None') if current_track else 'None'
     timeline_str = render_timeline_bar(current_playback_time, total_duration)
-    print(f"⏱️  Time:   {timeline_str}")
-    print(f"📢 Status: {current_status}")
-    print("---------------------------------------------------------")
-    print("🎧 DJ Active! [h] Help | [s] Search | [v] Queue | [y] Lyrics | [d] Download")
+    
+    info_lines = [
+        f"🔊 Title:  {title[:30]}",
+        f"⏱️  Time:   {timeline_str}",
+        f"📢 Status: {current_status}",
+        "-----------------------------------------",
+        "🎧 DJ Controls: [h] Help  | [s] Search",
+        "                [v] Queue | [y] Lyrics",
+        "                [d] Down. | [q] Main Menu"
+    ]
+
+    # Combine ASCII art and metadata side-by-side
+    with art_lock:
+        art = list(ascii_art_lines)
+
+    max_rows = max(len(art), len(info_lines))
+    for i in range(max_rows):
+        left = art[i] if i < len(art) else " " * 26
+        right = info_lines[i] if i < len(info_lines) else ""
+        print(f"{left}  │  {right}")
+
     print("---------------------------------------------------------")
 
     if show_help_overlay:
         print("\n📖 --- DJ PLAYER HELP DESK ---")
         print("  [Space]   -> Play / Pause Toggle")
-        print("  [r]       -> Toggle Audio Direction (Plays Backwards!)")
+        print("  [r]       -> Toggle Audio Direction (Reverse Play)")
         print("  [← / →]   -> Rewind / Fast Forward 10 Seconds")
         print("  [+ / -]   -> Volume Up / Volume Down")
         print("  [[ / ]]   -> Decrease / Increase Playback Tempo Speed")
@@ -118,8 +192,8 @@ def draw_dashboard():
                     else:
                         break
 
-                lines_before = 4  
-                lines_after = 12  
+                lines_before = 3  
+                lines_after = 8  
 
                 start_idx = max(0, active_idx - lines_before)
                 end_idx = min(len(parsed_lyrics), active_idx + lines_after + 1)
@@ -197,7 +271,6 @@ def fetch_synced_lyrics(title, artist):
         parsed_lyrics = [{'time': 0.0, 'text': "❌ No synchronized lyrics available for this song."}]
 
 def download_current_track(track):
-    """Downloads track with real-time percentage progress updates."""
     if not track or not track.get('videoId'):
         return
         
@@ -205,7 +278,8 @@ def download_current_track(track):
     title = track.get('title', 'Unknown Track')
     url = f"https://www.youtube.com/watch?v={video_id}"
     
-    download_dir = os.path.expanduser("~/Downloads")
+    # Save directly to ~/your music (Creates folder if missing)
+    download_dir = os.path.expanduser("~/your music")
     os.makedirs(download_dir, exist_ok=True)
     
     output_template = os.path.join(download_dir, "%(title)s.%(ext)s")
@@ -226,7 +300,6 @@ def download_current_track(track):
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         for line in iter(proc.stdout.readline, ''):
             if '[download]' in line and '%' in line:
-                # Extract percentage and speed using regex
                 pct_match = re.search(r'(\d+\.\d+)%', line)
                 speed_match = re.search(r'at\s+([^\s]+)', line)
                 
@@ -239,21 +312,18 @@ def download_current_track(track):
                 
         proc.wait()
         if proc.returncode == 0:
-            update_status(f"✅ Saved MP3 to ~/Downloads!")
+            update_status("✅ Saved MP3 to ~/your music!")
         else:
             update_status(f"❌ Failed to download '{title}'.")
     except Exception:
-        update_status(f"❌ Error during download.")
+        update_status("❌ Error during download.")
 
 def track_mpv_time_and_refresh():
-    """Background loop polling mpv for playback time & duration."""
     global current_playback_time, total_duration, stop_visualizer
     while not stop_visualizer:
         if mpv_proc and mpv_proc.poll() is None:
             try:
-                # Query current playback timestamp
                 payload_time = json.dumps({"command": ["get_property", "time-pos"]}) + "\n"
-                # Query total track duration
                 payload_dur = json.dumps({"command": ["get_property", "duration"]}) + "\n"
                 
                 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -462,7 +532,7 @@ def control_loop():
             if is_reversed:
                 send_mpv_command(["af", "set", "areverse"])
                 send_mpv_command(["seek", 0, "relative"])
-                update_status("🔄 REVERSE MODE ACTIVE (Audio flipping)")
+                update_status("🔄 REVERSE MODE ACTIVE")
             else:
                 send_mpv_command(["af", "set", ""])
                 send_mpv_command(["seek", 0, "relative"])
@@ -578,7 +648,7 @@ def main():
                 if not music_queue:
                     clean_terminal()
                     print("=================================")
-                    print("   Terminal Player Jukebox v8    ")
+                    print("   Terminal Player Jukebox v9    ")
                     print("=================================")
                     search_and_add_to_queue(yt, interactive=False)
                     continue
@@ -586,7 +656,7 @@ def main():
             if not current_track and music_queue:
                 current_track = music_queue.pop(0)
                 last_played_track = current_track
-                current_status = "💿 Loading audio track stream..."
+                current_status = "CD Loading audio track stream..."
                 show_help_overlay = False
                 show_queue_overlay = False
                 show_lyrics_overlay = False
@@ -601,9 +671,15 @@ def main():
             if current_track.get('artists'):
                 artist = current_track['artists'][0].get('name', '')
             
+            # Fetch lyrics in background
             lyrics_thread = threading.Thread(target=fetch_synced_lyrics, args=(title, artist))
             lyrics_thread.daemon = True
             lyrics_thread.start()
+
+            # Fetch ASCII artwork in background
+            art_thread = threading.Thread(target=fetch_ascii_art, args=(current_track,))
+            art_thread.daemon = True
+            art_thread.start()
 
             stream_url = get_audio_stream(current_track['videoId'])
             if not stream_url:
